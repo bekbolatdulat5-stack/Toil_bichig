@@ -8,16 +8,47 @@ namespace Toil_bichig
 {
     public partial class Form1 : Form
     {
-        private readonly string _toliConn =
-            "Data Source=" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "toli.db") + ";Version=3;";
-        private readonly string _savedConn =
-            "Data Source=" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "saved.db") + ";Version=3;";
+        private readonly string _toliConn;
+        private readonly string _savedConn;
 
         private int _selectedId = -1;
+        private string _selectedSavedEng = null;
 
         public Form1()
         {
             InitializeComponent();
+
+            string appDir = AppDomain.CurrentDomain.BaseDirectory;
+            string dataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Toil_bichig");
+            Directory.CreateDirectory(dataDir);
+
+            string toliPath = Path.Combine(dataDir, "toli.db");
+            string savedPath = Path.Combine(dataDir, "saved.db");
+
+            string sourceToli = Path.Combine(appDir, "toli.db");
+            string sourceSaved = Path.Combine(appDir, "saved.db");
+
+            if (!File.Exists(toliPath) && File.Exists(sourceToli))
+            {
+                File.Copy(sourceToli, toliPath);
+            }
+
+            if (!File.Exists(savedPath) && File.Exists(sourceSaved))
+            {
+                File.Copy(sourceSaved, savedPath);
+            }
+
+            _toliConn = $"Data Source={toliPath};Version=3;";
+            _savedConn = $"Data Source={savedPath};Version=3;";
+        }
+
+        private SQLiteConnection CreateOpenConnection(string connStr)
+        {
+            var conn = new SQLiteConnection(connStr);
+            conn.Open();
+            return conn;
         }
 
         private void Form1_Load(object sender, EventArgs e)
@@ -33,6 +64,10 @@ namespace Toil_bichig
 
             txtSearch.Text = "Хайх үг...";
             txtSearch.ForeColor = System.Drawing.Color.Gray;
+
+            dataGridView2.CellDoubleClick += dataGridView2_CellDoubleClick;
+            dataGridView2.KeyDown += dataGridView2_KeyDown;
+            dataGridView2.SelectionChanged += dataGridView2_SelectionChanged;
 
             LoadData();
             LoadSaved();
@@ -58,18 +93,15 @@ namespace Toil_bichig
 
         private void Execute(string connStr, string sql, params (string Name, object Value)[] ps)
         {
-            using (var conn = new SQLiteConnection(connStr))
+            using (var conn = CreateOpenConnection(connStr))
+            using (var cmd = conn.CreateCommand())
             {
-                conn.Open();
-                using (var cmd = conn.CreateCommand())
+                cmd.CommandText = sql;
+                foreach (var p in ps)
                 {
-                    cmd.CommandText = sql;
-                    foreach (var p in ps)
-                    {
-                        cmd.Parameters.AddWithValue(p.Name, p.Value);
-                    }
-                    cmd.ExecuteNonQuery();
+                    cmd.Parameters.AddWithValue(p.Name, p.Value);
                 }
+                cmd.ExecuteNonQuery();
             }
         }
 
@@ -82,14 +114,11 @@ namespace Toil_bichig
                                     rus TEXT NOT NULL)");
 
             long count;
-            using (var conn = new SQLiteConnection(_toliConn))
+            using (var conn = CreateOpenConnection(_toliConn))
+            using (var cmd = conn.CreateCommand())
             {
-                conn.Open();
-                using (var cmd = conn.CreateCommand())
-                {
-                    cmd.CommandText = "SELECT COUNT(*) FROM words";
-                    count = Convert.ToInt64(cmd.ExecuteScalar());
-                }
+                cmd.CommandText = "SELECT COUNT(*) FROM words";
+                count = Convert.ToInt64(cmd.ExecuteScalar());
             }
 
             if (count > 0) return;
@@ -143,18 +172,15 @@ namespace Toil_bichig
             }
 
             var table = new DataTable();
-            using (var conn = new SQLiteConnection(_toliConn))
+            using (var conn = CreateOpenConnection(_toliConn))
+            using (var cmd = conn.CreateCommand())
             {
-                conn.Open();
-                using (var cmd = conn.CreateCommand())
+                cmd.CommandText =
+                    "SELECT id, eng, mon, rus FROM words WHERE " + where + " ORDER BY id";
+                cmd.Parameters.AddWithValue("@q", q);
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.CommandText =
-                        "SELECT id, eng, mon, rus FROM words WHERE " + where + " ORDER BY id";
-                    cmd.Parameters.AddWithValue("@q", q);
-                    using (var reader = cmd.ExecuteReader())
-                    {
-                        table.Load(reader);
-                    }
+                    table.Load(reader);
                 }
             }
 
@@ -174,17 +200,14 @@ namespace Toil_bichig
         private void LoadSaved()
         {
             var table = new DataTable();
-            using (var conn = new SQLiteConnection(_savedConn))
+            using (var conn = CreateOpenConnection(_savedConn))
+            using (var cmd = conn.CreateCommand())
             {
-                conn.Open();
-                using (var cmd = conn.CreateCommand())
+                cmd.CommandText =
+                    "SELECT eng, mon, rus FROM saved_words ORDER BY saved_at DESC";
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.CommandText =
-                        "SELECT eng, mon, rus FROM saved_words ORDER BY saved_at DESC";
-                    using (var reader = cmd.ExecuteReader())
-                    {
-                        table.Load(reader);
-                    }
+                    table.Load(reader);
                 }
             }
 
@@ -201,14 +224,11 @@ namespace Toil_bichig
         private void UpdateStatusCount(int wordCount)
         {
             int savedCount = 0;
-            using (var conn = new SQLiteConnection(_savedConn))
+            using (var conn = CreateOpenConnection(_savedConn))
+            using (var cmd = conn.CreateCommand())
             {
-                conn.Open();
-                using (var cmd = conn.CreateCommand())
-                {
-                    cmd.CommandText = "SELECT COUNT(*) FROM saved_words";
-                    savedCount = Convert.ToInt32(cmd.ExecuteScalar());
-                }
+                cmd.CommandText = "SELECT COUNT(*) FROM saved_words";
+                savedCount = Convert.ToInt32(cmd.ExecuteScalar());
             }
             lblCount.Text = "Нийт: " + wordCount + " үг · Санасан: " + savedCount;
         }
@@ -234,17 +254,64 @@ namespace Toil_bichig
             return true;
         }
 
-        private bool WordExists(string eng)
+        private bool WordExists(string eng, int excludeId = -1)
         {
-            using (var conn = new SQLiteConnection(_toliConn))
+            using (var conn = CreateOpenConnection(_toliConn))
+            using (var cmd = conn.CreateCommand())
             {
-                conn.Open();
-                using (var cmd = conn.CreateCommand())
+                if (excludeId > 0)
+                {
+                    cmd.CommandText = "SELECT COUNT(*) FROM words WHERE LOWER(eng) = LOWER(@e) AND id != @id";
+                    cmd.Parameters.AddWithValue("@e", eng.Trim());
+                    cmd.Parameters.AddWithValue("@id", excludeId);
+                }
+                else
                 {
                     cmd.CommandText = "SELECT COUNT(*) FROM words WHERE LOWER(eng) = LOWER(@e)";
                     cmd.Parameters.AddWithValue("@e", eng.Trim());
-                    return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
                 }
+                return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
+            }
+        }
+
+        private void RemoveSavedWord(string eng)
+        {
+            if (string.IsNullOrWhiteSpace(eng)) return;
+
+            var confirm = MessageBox.Show(
+                $"\"{eng}\" үгийг санасан үгсээс хасах уу?",
+                "Санасан үг хасах",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (confirm == DialogResult.Yes)
+            {
+                Execute(_savedConn, "DELETE FROM saved_words WHERE eng = @e", ("@e", eng.Trim()));
+                _selectedSavedEng = null;
+                LoadSaved();
+                LoadData();
+            }
+        }
+
+        private void dataGridView2_SelectionChanged(object sender, EventArgs e)
+        {
+            if (dataGridView2.CurrentRow == null) return;
+            _selectedSavedEng = dataGridView2.CurrentRow.Cells["eng"]?.Value?.ToString();
+        }
+
+        private void dataGridView2_CellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0) return;
+            string eng = dataGridView2.Rows[e.RowIndex].Cells["eng"]?.Value?.ToString();
+            RemoveSavedWord(eng);
+        }
+
+        private void dataGridView2_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Delete && !string.IsNullOrWhiteSpace(_selectedSavedEng))
+            {
+                RemoveSavedWord(_selectedSavedEng);
+                e.Handled = true;
             }
         }
 
@@ -337,6 +404,12 @@ namespace Toil_bichig
                 return;
             }
             if (!InputsValid()) return;
+
+            if (WordExists(txtEng.Text, _selectedId))
+            {
+                MessageBox.Show("Энэ англи үг өөр мөр дээр аль хэдийн бүртгэгдсэн байна.");
+                return;
+            }
 
             Execute(_toliConn,
                 "UPDATE words SET eng = @e, mon = @m, rus = @r WHERE id = @id",
